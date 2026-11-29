@@ -77,6 +77,31 @@ local function PlayerKey()
     return (UnitName("player") or "Unknown") .. "-" .. (GetRealmName() or "Local")
 end
 
+-- Same realm, by the realm ID in the character's GUID ("Player-6929-..."), not its name (2026-11-29): a character
+-- whose every login came while GetRealmName() was empty is saved as realm "Local", and the realm and faction filter
+-- left out all its alts. Names are the fallback for keys without a GUID.
+local function RealmID(key)
+    return type(key) == "string" and string_match(key, "^Player%-(%d+)%-") or nil
+end
+local function SameRealm(keyA, altA, keyB, altB)
+    local a, b = RealmID(keyA), RealmID(keyB)
+    if a and b then return a == b end
+    return (altA and altA.realm) == (altB and altB.realm)
+end
+-- A "Local" (or empty) saved realm takes the name a character on the same realm ID was saved with.
+local function FixLocalRealms()
+    if not (DB and DB.chars) then return end
+    local names = {}
+    for k, alt in pairs(DB.chars) do
+        local id = RealmID(k)
+        if id and alt.realm and alt.realm ~= "" and alt.realm ~= "Local" then names[id] = alt.realm end
+    end
+    for k, alt in pairs(DB.chars) do
+        local id = RealmID(k)
+        if id and names[id] and (alt.realm == nil or alt.realm == "" or alt.realm == "Local") then alt.realm = names[id] end
+    end
+end
+
 local function BumpRevision()
     Roster.rev = Roster.rev + 1
     wipe(Roster.cache)
@@ -826,7 +851,7 @@ local function DropOldCopies()
     if not (DB and name and realm) then return end
     local dropped = false
     for k, alt in pairs(DB.chars) do
-        if k ~= key and alt.name == name and alt.realm == realm then
+        if k ~= key and alt.name == name and SameRealm(k, alt, key, { realm = realm }) then
             DB.chars[k], DB.mailed[k], DB.tooltipOff[k] = nil, nil, nil
             dropped = true
         end
@@ -906,7 +931,7 @@ local function TakeSnapshot()
     DB.chars[key] = {
         key = key,
         name = (MSC.GetCharacterName and MSC.GetCharacterName()) or UnitName("player"),
-        realm = MyRealm(),
+        realm = MyRealm(),   -- "Local" while the game gives no realm name: FixLocalRealms names it from a same-realm alt
         faction = UnitFactionGroup("player"),
         class = cls,
         race = UnitRace("player"),
@@ -927,6 +952,7 @@ local function TakeSnapshot()
         trade = trade,   -- tradeable gear by place (bags, bank, mail), for the BoE Finder
         shown = prev and prev.shown and specs[prev.shown] and prev.shown or nil,
     }
+    FixLocalRealms()
     BumpRevision()
     return not state.missing
 end
@@ -1301,7 +1327,7 @@ local function SortKey(res) return res.pct or 1e9 end
 
 local function InScope(alt)
     if not DB.settings.SameRealm then return true end
-    return alt.realm == MyRealm() and alt.faction == UnitFactionGroup("player")
+    return SameRealm(alt.key, alt, PlayerKey(), { realm = MyRealm() }) and alt.faction == UnitFactionGroup("player")
 end
 
 -- All alts (not the current character) that this item upgrades, biggest first.
@@ -1405,7 +1431,7 @@ local function FinderEntries()
                         else
                             local list = {}
                             for aKey, alt in pairs(DB.chars) do
-                                if aKey ~= hKey and alt.realm == holder.realm and alt.faction == holder.faction
+                                if aKey ~= hKey and SameRealm(aKey, alt, hKey, holder) and alt.faction == holder.faction
                                     and (DB.settings.ShowFuture or (info.reqLevel or 0) <= (alt.level or 0)) then
                                     local res = JudgeForAlt(alt, link, info)
                                     if res.state == "up" then res.alt = alt; list[#list + 1] = res end

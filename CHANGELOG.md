@@ -1,5 +1,10 @@
 # Sharpie's Gear Judge [Roster] - Version History
 
+## 🚀 v1.2.3
+
+### 🐛 Fixed
+- "This realm and faction only" showed only the character you were on when that character's realm name had come back empty from the game (saved as "Local"). Realms are now matched by the realm ID in each character's GUID, and a "Local" realm takes its real name from another character on that realm.
+
 ## 🚀 v1.2.2
 
 ### 🐛 Fixed
