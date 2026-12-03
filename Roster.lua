@@ -106,6 +106,7 @@ local function BumpRevision()
     Roster.rev = Roster.rev + 1
     wipe(Roster.cache)
     Roster.cacheSize = 0
+    if Roster.OnRevision then Roster.OnRevision() end -- the public API's ROSTER_CHANGED (section 9)
 end
 
 local function CopyScalars(t)
@@ -1165,11 +1166,12 @@ local function SpecDelta(alt, spec, sd, link, equipLoc, reqLevel)
         return best, bestIt
     end
 
-    local best, bestSlot, eqBest, bar, setGain, setBreak
+    local best, bestSlot, eqBest, bar, setGain, setBreak, bestRaw
     local newHit -- the item's Hit Rating, read once when the alt has a hit curve
     -- replaced: the equipped slots the new item takes over (for set bonuses and the hit curve)
     local function Try(slotId, newScore, owned, equipped, stashIt, replaced)
         if not newScore then return end
+        local raw = newScore
         local sDelta, gained, broken, setHit = SetDelta(sd, spec, link, replaced or { slotId })
         newScore = newScore + sDelta
         if sd.hitCap then
@@ -1182,7 +1184,7 @@ local function SpecDelta(alt, spec, sd, link, equipLoc, reqLevel)
         local d = newScore - owned
         if not best or d > best then
             best, bestSlot, bar = d, slotId, (owned > equipped) and stashIt or nil
-            setGain, setBreak = gained, broken
+            setGain, setBreak, bestRaw = gained, broken, raw
         end
         local de = newScore - equipped
         if not eqBest or de > eqBest then eqBest = de end
@@ -1263,7 +1265,8 @@ local function SpecDelta(alt, spec, sd, link, equipLoc, reqLevel)
         local other = (slotId == 16 or slotId == 17) and Other(slotId) or nil
         Single(slotId, Score(slotId, other))
     end
-    return best, bestSlot, eqBest, bar, setGain, setBreak
+    -- bestRaw (the item's own score in bestSlot, before set and cap fixes) is read by the public API only (section 9)
+    return best, bestSlot, eqBest, bar, setGain, setBreak, bestRaw
 end
 
 function ItemInfo(link)
@@ -2392,7 +2395,201 @@ local function CommitMail()
 end
 
 -- =========================================================================
--- 9. SLASH COMMAND & EVENTS
+-- 9. PUBLIC API (v1, Roster 1.3.0)
+-- Other addons judge items for your saved characters with Roster's own
+-- numbers: the same method and data as the alt lines on item tooltips (set
+-- bonuses, hit and expertise caps, better items in bags, bank and mail).
+-- Documentation: SGJ_Roster_API_Info.md in this folder. Like the core API
+-- (SharpiesGearJudgeAPI), nothing here throws: failures return nil and a
+-- reason string.
+-- =========================================================================
+local RAPI = { version = 1 }
+_G.SharpiesGearJudgeRosterAPI = RAPI
+if MSC then MSC.RosterAPI = RAPI end
+
+local apiCallbacks = { ROSTER_CHANGED = {} }
+local apiFirePending = false
+Roster.OnRevision = function()
+    if apiFirePending or not next(apiCallbacks.ROSTER_CHANGED) then return end
+    apiFirePending = true
+    C_Timer.After(0, function()
+        apiFirePending = false
+        for fn in pairs(apiCallbacks.ROSTER_CHANGED) do pcall(fn) end
+    end)
+end
+
+-- ScoreItemFor results: key|spec|against|link -> result or { reason }. Valid while the
+-- snapshots (Roster.rev) and the core's scoring (MSC.ScoringRevision) are unchanged.
+local apiCache, apiCacheSize, apiCacheRev, apiCacheMsc = {}, 0, -1, -1
+local API_CACHE_MAX = 2000
+local API_TWIN = { [11] = 12, [12] = 11, [13] = 14, [14] = 13, [16] = 17, [17] = 16 }
+
+local function ApiCopy(t)
+    local out = {}
+    for k, v in pairs(t) do
+        if type(v) == "table" then local c = {}; for k2, v2 in pairs(v) do c[k2] = v2 end; out[k] = c else out[k] = v end
+    end
+    return out
+end
+
+function RAPI.GetVersion()
+    return RAPI.version, (GetMeta and GetMeta(ADDON_NAME, "Version")) or "?"
+end
+
+-- True once the core API is ready and the saved characters are loaded.
+function RAPI.IsReady()
+    local core = MSC and MSC.API
+    return DB ~= nil and DB.chars ~= nil and core ~= nil and core.IsReady() == true
+end
+
+local function ApiSpecName(alt, spec)
+    local sd = alt.specs and alt.specs[spec]
+    return sd and (sd.pretty or PrettyName(sd.spec or spec)) or nil
+end
+
+local function ApiSpecList(alt)
+    local out = {}
+    for spec in pairs(alt.specs or {}) do out[#out + 1] = { spec = spec, specName = ApiSpecName(alt, spec) } end
+    table_sort(out, function(a, b)
+        if (a.spec == alt.active) ~= (b.spec == alt.active) then return a.spec == alt.active end
+        return a.spec < b.spec
+    end)
+    return out
+end
+
+local function CanJudge(alt, spec)
+    local sd = alt and alt.specs and alt.specs[spec or alt.active or ""]
+    return sd ~= nil and type(sd.weights) == "table" and next(sd.weights) ~= nil
+        and type(sd.slots) == "table" and next(sd.slots) ~= nil
+end
+
+-- opts: { sameFaction = true, sameRealm = false, includePlayer = false }
+function RAPI.GetCharacters(opts)
+    if not (DB and DB.chars) then return {} end
+    opts = opts or {}
+    local me = PlayerKey()
+    local myFaction = UnitFactionGroup("player")
+    local out = {}
+    for key, alt in pairs(DB.chars) do
+        local keep = type(alt) == "table" and (opts.includePlayer or key ~= me)
+        if keep and opts.sameFaction ~= false and alt.faction ~= myFaction then keep = false end
+        if keep and opts.sameRealm and not SameRealm(key, alt, me, { realm = MyRealm() }) then keep = false end
+        if keep then
+            out[#out + 1] = {
+                key = key, name = alt.name, realm = alt.realm, faction = alt.faction, class = alt.class,
+                level = alt.level, spec = alt.active, specName = alt.active and ApiSpecName(alt, alt.active) or nil,
+                specs = ApiSpecList(alt), updated = alt.updated, isPlayer = key == me,
+                needsLogin = (key ~= me and OldWeights(alt)) and true or false, canJudge = CanJudge(alt),
+            }
+        end
+    end
+    table_sort(out, function(a, b) return (a.name or "") < (b.name or "") end)
+    return out
+end
+
+local function ApiScore(key, link, spec, against)
+    local alt = DB.chars[key]
+    if type(alt) ~= "table" then return nil, "UNKNOWN_CHARACTER" end
+    spec = spec or alt.active
+    if not spec or not CanJudge(alt, spec) then return nil, "NO_COMPARISON" end
+    local sd = alt.specs[spec]
+    local info = ItemInfo(link)
+    if not info then
+        local id = GetItemInfoInstant(link)
+        if id and C_Item and C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, id) end
+        return nil, "NOT_CACHED"
+    end
+    local loc = info.equipLoc
+    if not loc or loc == "" or loc == "INVTYPE_NON_EQUIP" or loc == "INVTYPE_BAG" then return nil, "NOT_EQUIPPABLE" end
+    if not AltCanUse(alt, link, info) then return nil, "NOT_USABLE" end
+    if RelicBlocked(alt, link) then return nil, "NOT_SUPPORTED" end
+    local d, slotId, eqD, bar, gained, broken, raw = SpecDelta(alt, spec, sd, link, loc, info.reqLevel)
+    if not slotId then
+        -- no slot for it in this setup (a shield tank's two-hander, an off hand beside a two-hander), or none at all
+        local mapped = MSC.SlotMap and MSC.SlotMap[loc]
+        return nil, (mapped and mapped ~= 4) and "NOT_USABLE" or "NOT_EQUIPPABLE"
+    end
+    if against == "equipped" then d, bar = eqD, nil end
+    local slots = sd.slots
+    local worn = slots[slotId] and slots[slotId].link or nil
+    local twin = API_TWIN[slotId]
+    local equipped = worn == link or (twin ~= nil and slots[twin] ~= nil and slots[twin].link == link)
+    local total = sd.total or 0
+    local eps = MSC.VERDICT_EPS or 0.01
+    local r = {
+        itemLink = link, itemID = (GetItemInfoInstant(link)), characterKey = key,
+        spec = spec, specName = ApiSpecName(alt, spec),
+        slot = slotId, equippedLink = worn, equipped = equipped and true or false,
+        itemScore = raw, characterScore = total,
+        upgrade = d, upgradeEquipped = eqD,
+        setGain = gained, setBreak = broken,
+        stashedBy = (bar and (d or 0) <= eps and (eqD or 0) > eps) and { link = bar.link, where = bar.where or "bags" } or nil,
+        atLevel = ((info.reqLevel or 0) > (alt.level or 0)) and info.reqLevel or nil,
+        needsLogin = OldWeights(alt) and true or false,
+    }
+    if r.equipped then r.upgrade, r.upgradeEquipped, r.stashedBy = 0, 0, nil end
+    if total > 0 then
+        r.upgradePct = r.upgrade and (r.upgrade / total * 100) or nil
+        r.upgradePctEquipped = r.upgradeEquipped and (r.upgradeEquipped / total * 100) or nil
+    end
+    return r
+end
+
+-- key: a GUID from GetCharacters. opts: { spec = a key from that character's specs (default: its active spec),
+-- against = "owned" (default: worn gear plus bags, bank and mail, as the tooltip lines) or "equipped" }.
+-- The logged-in character is judged live by the core's ScoreItem (worn gear; opts are not used).
+function RAPI.ScoreItemFor(key, link, opts)
+    if not RAPI.IsReady() then return nil, "NOT_READY" end
+    if type(key) ~= "string" then return nil, "UNKNOWN_CHARACTER" end
+    if type(link) ~= "string" or not string_match(link, "item:%-?%d+") then return nil, "BAD_LINK" end
+    if key == PlayerKey() then
+        local r, why = MSC.API.ScoreItem(link)
+        if not r then return nil, why end
+        r.characterKey, r.upgradeEquipped, r.upgradePctEquipped, r.needsLogin = key, r.upgrade, r.upgradePct, false
+        return r
+    end
+    opts = type(opts) == "table" and opts or {}
+    local against = (opts.against == "equipped") and "equipped" or "owned"
+    local mscRev = MSC.ScoringRevision or 0
+    if apiCacheRev ~= Roster.rev or apiCacheMsc ~= mscRev then
+        wipe(apiCache); apiCacheSize, apiCacheRev, apiCacheMsc = 0, Roster.rev, mscRev
+    end
+    local ck = key .. "|" .. tostring(opts.spec or "") .. "|" .. against .. "|" .. link
+    local hit = apiCache[ck]
+    if hit then
+        if hit.reason then return nil, hit.reason end
+        return ApiCopy(hit)
+    end
+    Roster.missing = false
+    local ok, r, why = pcall(ApiScore, key, link, opts.spec, against)
+    if not ok then
+        if MSC.Debug then print("|cff00ccffSGJ Roster|r API error:", r) end
+        return nil, "ERROR"
+    end
+    -- item data still loading somewhere in the compare (a mailed item, the tooltip) is not cached: asked again later
+    local final = not Roster.missing and (r ~= nil or why == "UNKNOWN_CHARACTER" or why == "NO_COMPARISON"
+        or why == "NOT_EQUIPPABLE" or why == "NOT_USABLE" or why == "NOT_SUPPORTED")
+    if final then
+        if apiCacheSize >= API_CACHE_MAX then wipe(apiCache); apiCacheSize = 0 end
+        apiCache[ck] = r and ApiCopy(r) or { reason = why }
+        apiCacheSize = apiCacheSize + 1
+    end
+    if r then return r end
+    return nil, why
+end
+
+-- RegisterCallback("ROSTER_CHANGED", fn): fn() once a frame at most when a character's snapshot is saved or
+-- Roster's data changes otherwise (mail sent to an alt, a realm name fixed). Listen to the core's SCORES_CHANGED too.
+function RAPI.RegisterCallback(event, fn)
+    if apiCallbacks[event] and type(fn) == "function" then apiCallbacks[event][fn] = true return true end
+    return false
+end
+function RAPI.UnregisterCallback(event, fn)
+    if apiCallbacks[event] then apiCallbacks[event][fn] = nil end
+end
+
+-- =========================================================================
+-- 10. SLASH COMMAND & EVENTS
 -- =========================================================================
 SLASH_SGJROSTER1 = "/roster"
 SLASH_SGJROSTER2 = "/sgjroster"

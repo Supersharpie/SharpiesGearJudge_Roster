@@ -1,5 +1,10 @@
 # Sharpie's Gear Judge [Roster] - Version History
 
+## 🚀 v1.3.0
+
+### ✨ New
+- Other addons can now show your alts' upgrades with Roster's own numbers (set bonuses, hit caps and better items in bags, bank or mail included).
+
 ## 🚀 v1.2.3
 
 ### 🐛 Fixed
