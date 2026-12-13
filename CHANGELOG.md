@@ -1,5 +1,19 @@
 # Sharpie's Gear Judge [Roster] - Version History
 
+## 🚀 v1.4.0
+
+### ✨ New
+- **Grey out untrained weapons** (Roster tab, off by default): an alt that hasn't trained a weapon's skill is shown greyed out with **(train Swords)**, so you still see future upgrades. Each alt's weapon skills are saved at its next login.
+
+### 🔧 Changes
+- Cleaner grid: each character's column has a line in its class colour along the top, empty slots no longer fill the row with red, and the tooltip tick and remove **x** only show when you hover a name, so names aren't cut short (the tick stays visible on a character you've left out of tooltips).
+
+### 🐛 Fixes
+- An error while saving an off-spec no longer leaves the Gear Judge scoring with that spec's talents.
+- A spec swap right after a gear change no longer saves the new spec's gear before the Gear Judge has it.
+- Tooltip lines go in with the Gear Judge's own (needs Gear Judge 3.12.0), so Daylight UI's Rich tooltip card no longer flashes.
+- Items mailed to an alt now show as on the way even when the game had given no realm name when that alt or this character last logged in.
+
 ## 🚀 v1.3.0
 
 ### ✨ New

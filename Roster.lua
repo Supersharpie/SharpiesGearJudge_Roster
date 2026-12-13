@@ -32,6 +32,7 @@ local DEFAULTS = {
     SameRealm   = true,   -- only characters on this realm and faction
     ShowFuture  = true,   -- include alts below the item's required level
     MaxLines    = 3,      -- alts listed per tooltip (biggest upgrades first)
+    MarkUntrained = false, -- grey out alts that haven't trained the weapon's skill, with "(train X)"
 }
 local MAX_LINE_CHOICES = { 1, 2, 3, 5, 10 }
 
@@ -52,6 +53,12 @@ local SLOT_LABELS = {
 local TWO_HAND = { INVTYPE_2HWEAPON = true, INVTYPE_STAFF = true, INVTYPE_POLEARM = true }
 -- Relic subclasses (armour class 4) and the class that uses them.
 local RELIC_CLASS = { [7] = "PALADIN", [8] = "DRUID", [9] = "SHAMAN" }
+-- Weapon subclass -> its weapon skill spell. Forever has no skill lines (GetSkillLineInfo
+-- is gone); a trained weapon skill is a known spell (IsPlayerSpell), the same in every language.
+local WEAPON_SKILL_SPELL = {
+    [0] = 196, [1] = 197, [2] = 264, [3] = 266, [4] = 198, [5] = 199, [6] = 200, [7] = 201,
+    [8] = 202, [10] = 227, [13] = 15590, [15] = 1180, [16] = 2567, [18] = 5011, [19] = 5009,
+}
 -- Account-wide scoring options saved with each snapshot, so an alt's new
 -- items are scored the same way as its saved gear.
 local SCORING_KEYS = { "EnchantMode", "GemMode", "GemQuality", "AssumeCampingBuffs" }
@@ -140,6 +147,37 @@ end
 
 local function ColoredName(alt)
     return "|c" .. ClassColor(alt.class) .. (alt.name or "?") .. "|r"
+end
+
+-- The weapon skills this character knows: { [subClassID] = true }, or nil when the
+-- client can't say (every class knows at least one, so an empty answer is no answer).
+local function KnownWeapons()
+    if not IsPlayerSpell then return nil end
+    local t = {}
+    for sub, id in pairs(WEAPON_SKILL_SPELL) do
+        if IsPlayerSpell(id) then t[sub] = true end
+    end
+    return next(t) and t or nil
+end
+
+-- The skill name ("One-Handed Swords") when the "grey out untrained weapons" option is on
+-- and this character hasn't trained the weapon's skill; nil otherwise. Alts use what
+-- they knew at their last snapshot; the current character is checked live.
+local function UntrainedSkill(alt, info, isMe)
+    if not (DB and DB.settings.MarkUntrained) or info.classID ~= 2 then return nil end
+    local id = WEAPON_SKILL_SPELL[info.subClassID]
+    if not id then return nil end
+    local known = isMe and KnownWeapons() or alt.trainedWeapons
+    if type(known) ~= "table" or known[info.subClassID] then return nil end
+    return (C_Spell and C_Spell.GetSpellName and C_Spell.GetSpellName(id))
+        or (GetSpellInfo and GetSpellInfo(id)) or "?"
+end
+
+-- Text with its colour codes taken out, shown grey.
+local function Grey(s)
+    s = string.gsub(s, "|c%x%x%x%x%x%x%x%x", "")
+    s = string.gsub(s, "|r", "")
+    return "|cff808080" .. s .. "|r"
 end
 
 local function DaysOld(alt)
@@ -900,11 +938,14 @@ local function TakeSnapshot()
                 local origTalents = MSC.TalentCache
                 local saved = MSC.GetSavedTalents(pick, tSpec)
                 if saved then MSC.TalentCache = saved end
-                local ok, tWeights = pcall(MSC.GetWeightsByName, tSpec)
-                if ok and type(tWeights) == "table" and next(tWeights) then
-                    local okG, tGear = pcall(MSC.GetBestOwnedGear, tWeights, tSpec)
-                    specs[tSpec] = SnapshotSpec(tWeights, tSpec, (okG and tGear) or gear, state, stashItems, canDW)
-                end
+                -- Any error still puts your own talents back, or the core would keep scoring with these.
+                pcall(function()
+                    local ok, tWeights = pcall(MSC.GetWeightsByName, tSpec)
+                    if ok and type(tWeights) == "table" and next(tWeights) then
+                        local okG, tGear = pcall(MSC.GetBestOwnedGear, tWeights, tSpec)
+                        specs[tSpec] = SnapshotSpec(tWeights, tSpec, (okG and tGear) or gear, state, stashItems, canDW)
+                    end
+                end)
                 MSC.TalentCache = origTalents
             end
         end
@@ -946,6 +987,7 @@ local function TakeSnapshot()
         canDW = canDW,
         scoring = ScoringOptions(),
         validWeapons = valid,
+        trainedWeapons = KnownWeapons(),   -- weapon skills known (for "grey out untrained weapons")
         active = spec,
         specs = specs,
         bankLinks = bankLinks,
@@ -958,11 +1000,19 @@ local function TakeSnapshot()
     return not state.missing
 end
 
-local snapPending, snapRetries = false, 0
+local snapPending, snapRetries, snapDue = false, 0, 0
+-- One snapshot at a time; a later request with a longer wait (a spec swap waits for the core
+-- to save that spec's gear) pushes the pending one back instead of being dropped.
 local function RequestSnapshot(delay)
-    if snapPending then return end
-    snapPending = true
-    C_Timer.After(delay or 2, function()
+    local due = GetTime() + (delay or 2)
+    if snapPending then
+        if due > snapDue then snapDue = due end
+        return
+    end
+    snapPending, snapDue = true, due
+    local function Fire()
+        local wait = snapDue - GetTime()
+        if wait > 0.05 then C_Timer.After(wait, Fire); return end
         snapPending = false
         if InCombatLockdown() then RequestSnapshot(5); return end
         local ok, complete = pcall(TakeSnapshot)
@@ -978,7 +1028,8 @@ local function RequestSnapshot(delay)
             snapRetries = 0
         end
         if Roster.RefreshPage then Roster.RefreshPage() end
-    end)
+    end
+    C_Timer.After(delay or 2, Fire)
 end
 -- Gear for PvP changes this character's weights: snapshot again. (Other
 -- characters keep the weights from their last login until they log in.)
@@ -1536,17 +1587,36 @@ local function DrawTooltip(tooltip)
             break
         end
         local alt = res.alt
+        -- Option on and this character hasn't trained the weapon's skill: the row in grey, with "(train X)".
+        local skill = UntrainedSkill(alt, info, res.me)
+        local trainNote = skill and (" |cffff6060" .. string_format(L["(train %s)"], skill) .. "|r") or ""
         if rich then
             local name = ColoredName(alt) .. (res.me and (" |cff888888" .. L["(you)"] .. "|r") or StaleNote(alt)) .. SetNote(res)
-            MSC.Rich.Row(tooltip, name, TierText(res))
-            MSC.Rich.Row(tooltip, "  |cff888888" .. SpecLabel(alt.specs[res.spec]) .. " " .. (alt.level or "?") .. "|r", WhenText(res))
+            local sub, tier, when = "  |cff888888" .. SpecLabel(alt.specs[res.spec]) .. " " .. (alt.level or "?") .. "|r", TierText(res), WhenText(res)
+            if skill then name, sub, tier, when = Grey(name), Grey(sub), Grey(tier), Grey(when) end
+            MSC.Rich.Row(tooltip, name .. trainNote, tier)
+            MSC.Rich.Row(tooltip, sub, when)
         else
             local left = "  " .. ColoredName(alt) .. " |cff888888(" .. SpecLabel(alt.specs[res.spec]) .. " " .. (alt.level or "?") .. ")|r"
-            left = left .. (res.me and (" |cff888888" .. L["(you)"] .. "|r") or StaleNote(alt))
-            tooltip:AddDoubleLine(left .. SetNote(res), TierText(res) .. " |cff888888-|r " .. WhenText(res), 1, 1, 1, 1, 1, 1)
+            left = left .. (res.me and (" |cff888888" .. L["(you)"] .. "|r") or StaleNote(alt)) .. SetNote(res)
+            local right = TierText(res) .. " |cff888888-|r " .. WhenText(res)
+            if skill then left, right = Grey(left), Grey(right) end
+            tooltip:AddDoubleLine(left .. trainNote, right, 1, 1, 1, 1, 1, 1)
         end
     end
-    if tooltip:IsVisible() then tooltip:Show() end
+    -- Inside the Gear Judge's pass its own final Show lays the tooltip out once (a second Show
+    -- makes Daylight UI's Rich card rebuild, which flashes).
+    if not Roster.inJudgePass and tooltip:IsVisible() then tooltip:Show() end
+end
+
+-- The Gear Judge calls this inside its tooltip pass, before its final Show (Judge.lua). Roster's own
+-- hooks below stay as the fallback when the Judge doesn't draw (hidden tooltips setting, items still
+-- loading); the link check in DrawTooltip keeps the lines from being added twice.
+function MSC.RosterTooltipLines(tooltip)
+    Roster.inJudgePass = true
+    local ok, err = pcall(DrawTooltip, tooltip)
+    Roster.inJudgePass = false
+    if not ok and MSC.Debug then print("|cff00ccffSGJ Roster|r tooltip error:", err) end
 end
 
 local function HookTooltip(tt)
@@ -1736,7 +1806,7 @@ function Roster.DrawOwnWaiting(tooltip, link)
         tooltip:AddDoubleLine("  " .. x.it.link .. " |cff888888(" .. WhereText(x.it.where) .. ")|r",
             "|cff00ff00+" .. string_format("%.1f", x.score - e.score) .. "|r" .. lvl, 1, 1, 1, 1, 1, 1)
     end
-    if tooltip:IsVisible() then tooltip:Show() end
+    if not Roster.inJudgePass and tooltip:IsVisible() then tooltip:Show() end
     return true
 end
 
@@ -1755,8 +1825,12 @@ local function CreateColumn(parent, index)
         line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetColorTexture(T.Accent[1], T.Accent[2], T.Accent[3], 0.5)
     end
     head.hl = head:CreateTexture(nil, "HIGHLIGHT"); head.hl:SetAllPoints(); head.hl:SetColorTexture(1, 1, 1, T and 0.04 or 0)
+    if T then  -- 1.4.0: a 2px top edge in the character's class colour (set in FillColumn)
+        head.edge = head:CreateTexture(nil, "ARTWORK", nil, 1); head.edge:SetHeight(2)
+        head.edge:SetPoint("TOPLEFT"); head.edge:SetPoint("TOPRIGHT")
+    end
     head.name = head:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    head.name:SetPoint("TOPLEFT", 4, -4); head.name:SetPoint("TOPRIGHT", -30, -4); head.name:SetJustifyH("LEFT"); head.name:SetWordWrap(false)
+    head.name:SetPoint("TOPLEFT", 6, -6); head.name:SetPoint("TOPRIGHT", -4, -6); head.name:SetJustifyH("LEFT"); head.name:SetWordWrap(false)
     head.sub = head:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     head.sub:SetPoint("TOPLEFT", head.name, "BOTTOMLEFT", 0, -3); head.sub:SetPoint("RIGHT", -4, 0); head.sub:SetJustifyH("LEFT"); head.sub:SetWordWrap(false)
     TextColor(head.sub, "Muted", 0.7, 0.7, 0.7)
@@ -1823,6 +1897,21 @@ local function CreateColumn(parent, index)
     end)
     tip:SetScript("OnLeave", function() GameTooltip:Hide() end)
     head.tip = tip
+    -- 1.4.0: the tooltip tick and the remove x only show while the mouse is on the header (the tick also while it
+    -- is off, so a left-out character is easy to spot), so the name gets the whole width the rest of the time.
+    function head:SyncControls()
+        local over = self:IsMouseOver()
+        local off = self.key and DB.tooltipOff[self.key] and true or false
+        local showDel = over and not self.me
+        local showTip = (over or off) and not self.me
+        self.del:SetShown(showDel); self.tip:SetShown(showTip)
+        self.name:SetPoint("TOPRIGHT", (showDel or showTip) and -32 or -4, -6)
+        self.lastOver = over
+    end
+    head:SetScript("OnUpdate", function(self)
+        if self:IsMouseOver() ~= self.lastOver then self:SyncControls() end
+    end)
+    tip:HookScript("OnClick", function() head:SyncControls() end)
     col.head = head
 
     col.cells = {}
@@ -1855,9 +1944,15 @@ local function FillColumn(col, entry, judge)
     local sd = alt.specs and alt.specs[spec]
     local nSpecs = #SpecKeys(alt)
     head.sub:SetText(string_format(L["Lv %d"], alt.level or 0) .. "  " .. SpecLabel(sd) .. (nSpecs > 1 and " |cff00ccff*|r" or ""))
-    head.del:SetShown(not entry.me)
-    head.tip:SetShown(not entry.me)
+    head.me = entry.me
     head.tip:SetChecked(not DB.tooltipOff[entry.key])
+    head:SyncControls()
+    if head.edge then
+        local cr, cg, cb = 1, 0.82, 0
+        local cc = alt.class and RAID_CLASS_COLORS and RAID_CLASS_COLORS[alt.class]
+        if cc then cr, cg, cb = cc.r, cc.g, cc.b end
+        head.edge:SetColorTexture(cr, cg, cb, entry.me and 1 or 0.7)
+    end
     head:Show()
 
     local slots = sd and sd.slots or {}
@@ -1888,8 +1983,8 @@ local function FillColumn(col, entry, judge)
             cell.text:SetText("|cff666666" .. L["(two-hander)"] .. "|r")
         else
             cell.icon:Hide()
-            cell.text:SetText("|cffff5555" .. L["empty"] .. "|r" .. mark)
-            cell.bg:SetColorTexture(1, 0, 0, 0.06)
+            -- 1.4.0: a soft red word, no red fill (a column of empty slots made whole rows red)
+            cell.text:SetText("|cffb06060" .. L["empty"] .. "|r" .. mark)
         end
         if judge and judge.slot == slotId then
             if themed then cell.bg:SetColorTexture(1, 1, 1, 0.06); cell.mark:Show() else cell.bg:SetColorTexture(1, 0.82, 0, 0.18) end
@@ -2169,7 +2264,8 @@ local function BuildPage(parent)
     local _, l1 = Checkbox(page, L["Tooltip lines"], "ShowTooltip", row1, -4)
     local _, l2 = Checkbox(page, L["Tradeable (BoE) items only"], "BoEOnly", l1)
     local _, l3 = Checkbox(page, L["This realm and faction only"], "SameRealm", row2, -4)
-    Checkbox(page, L["Include higher-level items"], "ShowFuture", l3)
+    local _, l4 = Checkbox(page, L["Include higher-level items"], "ShowFuture", l3)
+    Checkbox(page, L["Grey out untrained weapons"], "MarkUntrained", l4)
 
     local topN = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
     topN:SetSize(130, 20)
@@ -2361,10 +2457,17 @@ local function RecipientKey(name)
     local n, r = string_match(name, "^([^%-]+)%-(.+)$")
     n = string.lower(n or name)
     r = r and string.lower(r:gsub("%s", "")) or nil
-    local myRealm = string.lower((MyRealm() or ""):gsub("%s", ""))
+    -- No realm typed: same realm as me, by realm ID (a "Local" saved realm still matches, 2026-12-13).
+    local me = PlayerKey()
+    local mine = { realm = MyRealm() }
     for key, alt in pairs(DB.chars) do
-        local altRealm = string.lower((alt.realm or ""):gsub("%s", ""))
-        if string.lower(alt.name or "") == n and altRealm == (r or myRealm) then return key end
+        if string.lower(alt.name or "") == n then
+            if r then
+                if string.lower((alt.realm or ""):gsub("%s", "")) == r then return key end
+            elseif SameRealm(key, alt, me, mine) then
+                return key
+            end
+        end
     end
     return nil
 end
