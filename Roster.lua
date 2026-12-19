@@ -1379,6 +1379,14 @@ end
 
 local function SortKey(res) return res.pct or 1e9 end
 
+-- The Gear Judge's Bank Alt Mode (Settings, per character): that character's own upgrades don't matter, so it isn't
+-- listed on tooltips or as a receiver in the BoE Finder. Its items still are, for your other characters.
+local function IsBankAlt(key)
+    local all = SGJ_Settings and SGJ_Settings.BankAlts
+    return (all and all[key]) and true or false
+end
+local function OffTooltips(key) return DB.tooltipOff[key] or IsBankAlt(key) end
+
 local function InScope(alt)
     if not DB.settings.SameRealm then return true end
     return SameRealm(alt.key, alt, PlayerKey(), { realm = MyRealm() }) and alt.faction == UnitFactionGroup("player")
@@ -1397,7 +1405,7 @@ local function UpgradesFor(link)
     -- Set when some alt-side item data wasn't loaded yet: don't cache then.
     Roster.missing = false
     for key, alt in pairs(DB.chars) do
-        if key ~= me and InScope(alt) and not DB.tooltipOff[key] and (DB.settings.ShowFuture or (info.reqLevel or 0) <= (alt.level or 0)) then
+        if key ~= me and InScope(alt) and not OffTooltips(key) and (DB.settings.ShowFuture or (info.reqLevel or 0) <= (alt.level or 0)) then
             local res = JudgeForAlt(alt, link, info)
             if res.state == "up" then
                 res.alt = alt
@@ -1409,7 +1417,7 @@ local function UpgradesFor(link)
     -- change), against what you wear: one ranked list of who gains most. Only when
     -- another character is listed; alone it would repeat the core's Upgrade line.
     local mine = DB.chars[me]
-    if #list > 0 and mine and not DB.tooltipOff[me] and (DB.settings.ShowFuture or (info.reqLevel or 0) <= (mine.level or 0)) then
+    if #list > 0 and mine and not OffTooltips(me) and (DB.settings.ShowFuture or (info.reqLevel or 0) <= (mine.level or 0)) then
         local res = JudgeForAlt(mine, link, info, nil, true)
         if res.state == "up" then res.alt, res.me = mine, true; list[#list + 1] = res end
     end
@@ -1438,7 +1446,7 @@ if MSC then
         if not E or not DB or not DB.chars then return {} end
         local me, out = PlayerKey(), {}
         for key, alt in pairs(DB.chars) do
-            if key ~= me and InScope(alt) and not DB.tooltipOff[key] then
+            if key ~= me and InScope(alt) and not OffTooltips(key) then
                 local best, bestSlot
                 for spec, sd in pairs(alt.specs or {}) do
                     if sd.weights and sd.slots then
@@ -1485,7 +1493,7 @@ local function FinderEntries()
                         else
                             local list = {}
                             for aKey, alt in pairs(DB.chars) do
-                                if aKey ~= hKey and SameRealm(aKey, alt, hKey, holder) and alt.faction == holder.faction
+                                if aKey ~= hKey and not IsBankAlt(aKey) and SameRealm(aKey, alt, hKey, holder) and alt.faction == holder.faction
                                     and (DB.settings.ShowFuture or (info.reqLevel or 0) <= (alt.level or 0)) then
                                     local res = JudgeForAlt(alt, link, info)
                                     if res.state == "up" then res.alt = alt; list[#list + 1] = res end
@@ -1792,6 +1800,7 @@ function Roster.DrawOwnWaiting(tooltip, link)
     if not slotId then return false end
     -- A bag copy of the same item (identical link) isn't the worn one: alt lines.
     if MSC.IsHoveredBagCopy and MSC.IsHoveredBagCopy(tooltip, link) then return false end
+    if IsBankAlt(PlayerKey()) then return true end
     local me = DB.chars[PlayerKey()]
     local sd = me and me.specs and me.specs[me.active]
     local e = sd and sd.slots and sd.slots[slotId]

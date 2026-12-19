@@ -1,5 +1,10 @@
 # Sharpie's Gear Judge [Roster] - Version History
 
+## 🚀 v1.5.0
+
+### ✨ New
+- Supports the Gear Judge's new Bank Alt Mode (Gear Judge 3.14.0): a bank character isn't listed on item tooltips or as a receiver in the BoE Finder. The items it holds still are, for your other characters.
+
 ## 🚀 v1.4.0
 
 ### ✨ New
