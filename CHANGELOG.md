@@ -1,5 +1,10 @@
 # Sharpie's Gear Judge [Roster] - Version History
 
+## 🚀 v1.5.1
+
+### 🐛 Fixes
+- **WoW Forever:** items that differ only by random suffix ("of the Bear", "of the Eagle") are no longer treated as the same item. The BoE Finder lists each one on its own row, and an item mailed to an alt stays listed as on the way even if that alt has the same item with another suffix.
+
 ## 🚀 v1.5.0
 
 ### ✨ New

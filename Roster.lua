@@ -853,18 +853,21 @@ end
 -- read, also drop ones past the delivery delay that aren't there any more
 -- (taken and sold, returned or deleted).
 local MAIL_DELAY = 3600
--- Links carry the level of whoever made them, so match on item ID,
--- enchant, gems and random suffix only.
+-- Links carry the level of whoever made them, so match on item ID, enchant, gems,
+-- random suffix and bonus IDs only. Forever keeps the suffix ("of the Bear") in the
+-- bonus IDs: field 13 is how many there are, the IDs follow (1.5.1).
 local function ItemKey(link)
     local str = type(link) == "string" and string_match(link, "item:([%-%d:]+)")
     if not str then return link end
     local parts, n = {}, 0
     for f in string.gmatch(str .. ":", "([^:]*):") do
         n = n + 1
-        if n > 7 then break end
         parts[n] = (f == "" and "0") or f
     end
-    return table.concat(parts, ":")
+    local key = table.concat(parts, ":", 1, math.min(n, 7))
+    local bonuses = math.min(tonumber(parts[13]) or 0, n - 13)
+    if bonuses > 0 then key = key .. "|" .. table.concat(parts, ":", 14, 13 + bonuses) end
+    return key
 end
 
 local function ClearArrivedMail(key, seen, gear, inboxComplete)
